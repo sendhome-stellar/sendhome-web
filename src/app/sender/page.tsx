@@ -80,16 +80,15 @@ export default function SenderDashboardPage() {
         client.get_beneficiaries({ vault_id: id }),
         client.get_earmarks({ vault_id: id }),
       ]);
+      const unwrap = <T,>(val: unknown): T =>
+        val && typeof val === 'object' && 'unwrap' in val
+          ? (val as { unwrap: () => T }).unwrap()
+          : (val as T);
+
       return {
-        vault: (vaultTx.result as { unwrap?: () => VaultInfo }).unwrap
-          ? (vaultTx.result as { unwrap: () => VaultInfo }).unwrap()
-          : (vaultTx.result as VaultInfo),
-        beneficiaries: (bensTx.result as { unwrap?: () => BeneficiaryInfo[] }).unwrap
-          ? (bensTx.result as { unwrap: () => BeneficiaryInfo[] }).unwrap()
-          : (bensTx.result as BeneficiaryInfo[]),
-        earmarks: (earmarksTx.result as { unwrap?: () => EarmarkInfo[] }).unwrap
-          ? (earmarksTx.result as { unwrap: () => EarmarkInfo[] }).unwrap()
-          : (earmarksTx.result as EarmarkInfo[]),
+        vault: unwrap<VaultInfo>(vaultTx.result),
+        beneficiaries: unwrap<BeneficiaryInfo[]>(bensTx.result),
+        earmarks: unwrap<EarmarkInfo[]>(earmarksTx.result),
       };
     },
   });
