@@ -3,7 +3,7 @@ import type {
   BeneficiaryInfo,
   EarmarkInfo,
   VaultInfo,
-} from '../generated/contracts/vault/src';
+} from './contract-types';
 
 export const VAULT_CONTRACT_ID =
   process.env.NEXT_PUBLIC_VAULT_CONTRACT_ID ??

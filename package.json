@@ -1,6 +1,7 @@
 {
   "name": "sendhome-web",
   "version": "0.1.0",
+  "packageManager": "pnpm@12.23.0",
   "description": "Next.js 16 frontend for SendHome cross-border Stellar family remittance vaults",
   "license": "Apache-2.0",
   "private": true,
