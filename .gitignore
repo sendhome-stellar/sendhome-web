@@ -8,3 +8,5 @@ playwright-report/
 test-results/
 src/generated/
 .DS_Store
+next-env.d.ts
+*.tsbuildinfo
