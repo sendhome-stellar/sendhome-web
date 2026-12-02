@@ -1,0 +1,14 @@
+allowBuilds:
+  "@reown/appkit": false
+  "@tailwindcss/oxide": true
+  bufferutil: false
+  esbuild: true
+  secp256k1: true
+  sharp: true
+  unrs-resolver: true
+  utf-8-validate: false
+
+minimumReleaseAgeExclude:
+  - "@playwright/test@1.65.2"
+  - playwright-core@1.65.2
+  - playwright@1.65.2
