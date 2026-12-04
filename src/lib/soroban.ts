@@ -1,9 +1,36 @@
-import { contract } from '@stellar/stellar-sdk';
+import {
+  Asset,
+  BASE_FEE,
+  Horizon,
+  Memo,
+  Operation,
+  StrKey,
+  TransactionBuilder,
+  contract,
+} from '@stellar/stellar-sdk';
 import type {
   BeneficiaryInfo,
   EarmarkInfo,
   VaultInfo,
 } from './contract-types';
+
+export const STELLAR_NETWORK: 'mainnet' | 'testnet' =
+  process.env.NEXT_PUBLIC_STELLAR_NETWORK === 'mainnet' ||
+  process.env.NEXT_PUBLIC_STELLAR_NETWORK === 'public'
+    ? 'mainnet'
+    : 'testnet';
+
+export const STELLAR_HORIZON_URL =
+  process.env.NEXT_PUBLIC_STELLAR_HORIZON_URL ??
+  (STELLAR_NETWORK === 'mainnet'
+    ? 'https://horizon.stellar.org'
+    : 'https://horizon-testnet.stellar.org');
+
+export const USDC_ASSET_CODE = 'USDC';
+
+export const USDC_ASSET_ISSUER =
+  process.env.NEXT_PUBLIC_USDC_ISSUER ??
+  'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
 
 export const VAULT_CONTRACT_ID =
   process.env.NEXT_PUBLIC_VAULT_CONTRACT_ID ??
@@ -119,6 +146,124 @@ export async function createVaultClient(
   return client as unknown as SendHomeVaultClient;
 }
 
+export function isValidStellarAddress(addr: string): boolean {
+  return StrKey.isValidEd25519PublicKey(addr.trim());
+}
+
+export interface AccountBalances {
+  exists: boolean;
+  xlm: string;
+  usdc: string;
+  hasUsdcTrustline: boolean;
+}
+
+export async function getAccountBalances(
+  address: string,
+): Promise<AccountBalances> {
+  const server = new Horizon.Server(STELLAR_HORIZON_URL);
+  try {
+    const account = await server.loadAccount(address);
+    let xlm = '0';
+    let usdc = '0';
+    let hasUsdcTrustline = false;
+
+    for (const bal of account.balances) {
+      if (bal.asset_type === 'native') {
+        xlm = bal.balance;
+      } else if (
+        (bal.asset_type === 'credit_alphanum4' ||
+          bal.asset_type === 'credit_alphanum12') &&
+        bal.asset_code === USDC_ASSET_CODE
+      ) {
+        if (!USDC_ASSET_ISSUER || bal.asset_issuer === USDC_ASSET_ISSUER) {
+          hasUsdcTrustline = true;
+          usdc = bal.balance;
+        }
+      }
+    }
+
+    return { exists: true, xlm, usdc, hasUsdcTrustline };
+  } catch (err: unknown) {
+    const status =
+      (err as { response?: { status?: number } })?.response?.status ?? 0;
+    if (status === 404) {
+      return { exists: false, xlm: '0', usdc: '0', hasUsdcTrustline: false };
+    }
+    throw err;
+  }
+}
+
+export async function buildChangeTrustXdr(
+  address: string,
+  assetCode = USDC_ASSET_CODE,
+  assetIssuer = USDC_ASSET_ISSUER,
+): Promise<string> {
+  const server = new Horizon.Server(STELLAR_HORIZON_URL);
+  const account = await server.loadAccount(address);
+  const asset = new Asset(assetCode, assetIssuer);
+
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+  })
+    .addOperation(Operation.changeTrust({ asset }))
+    .setTimeout(180)
+    .build();
+
+  return tx.toXDR();
+}
+
+export async function buildPaymentXdr(params: {
+  source: string;
+  destination: string;
+  assetCode: string;
+  assetIssuer?: string;
+  amount: string;
+  memo?: string;
+  memoType?: string;
+}): Promise<string> {
+  const server = new Horizon.Server(STELLAR_HORIZON_URL);
+  const account = await server.loadAccount(params.source);
+
+  const asset =
+    params.assetCode === 'XLM' || params.assetCode === 'native'
+      ? Asset.native()
+      : new Asset(params.assetCode, params.assetIssuer ?? USDC_ASSET_ISSUER);
+
+  const builder = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+  }).addOperation(
+    Operation.payment({
+      destination: params.destination,
+      asset,
+      amount: params.amount,
+    }),
+  );
+
+  if (params.memo) {
+    const type = (params.memoType ?? 'text').toLowerCase();
+    if (type === 'id') {
+      builder.addMemo(Memo.id(params.memo));
+    } else if (type === 'hash') {
+      builder.addMemo(Memo.hash(params.memo));
+    } else {
+      builder.addMemo(Memo.text(params.memo));
+    }
+  }
+
+  return builder.setTimeout(180).build().toXDR();
+}
+
+export async function submitSignedHorizonXdr(
+  signedXdr: string,
+): Promise<{ hash: string }> {
+  const server = new Horizon.Server(STELLAR_HORIZON_URL);
+  const tx = TransactionBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE);
+  const res = await server.submitTransaction(tx);
+  return { hash: res.hash };
+}
+
 export function formatStroops(stroops: bigint | string | number): string {
   const num = Number(stroops) / 10_000_000;
   return num.toLocaleString('en-US', {
@@ -134,5 +279,6 @@ export function toStroops(amount: string | number): bigint {
 }
 
 export function stellarExpertTxUrl(hash: string): string {
-  return `https://stellar.expert/explorer/testnet/tx/${hash}`;
+  const net = STELLAR_NETWORK === 'mainnet' ? 'public' : 'testnet';
+  return `https://stellar.expert/explorer/${net}/tx/${hash}`;
 }

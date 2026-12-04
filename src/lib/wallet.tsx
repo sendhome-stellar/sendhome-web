@@ -13,6 +13,8 @@ import { AlbedoModule } from '@creit.tech/stellar-wallets-kit/modules/albedo';
 import { FreighterModule } from '@creit.tech/stellar-wallets-kit/modules/freighter';
 import { LobstrModule } from '@creit.tech/stellar-wallets-kit/modules/lobstr';
 import { xBullModule } from '@creit.tech/stellar-wallets-kit/modules/xbull';
+import { api } from './api';
+import { STELLAR_NETWORK, STELLAR_NETWORK_PASSPHRASE } from './soroban';
 
 export interface MockWalletAdapter {
   address: string;
@@ -29,25 +31,34 @@ interface WalletContextValue {
   address: string | null;
   connecting: boolean;
   error: string | null;
-  network: 'testnet';
+  network: 'mainnet' | 'testnet';
+  apiToken: string | null;
+  authenticating: boolean;
   connect: () => Promise<void>;
   disconnect: () => void;
   signTransaction: (xdr: string) => Promise<string>;
+  authenticateApi: () => Promise<string>;
 }
 
 const WalletContext = createContext<WalletContextValue | null>(null);
 
 const STORAGE_KEY = 'sendhome_wallet_address';
+const JWT_STORAGE_KEY = 'sendhome_api_jwt';
 let kitInitialized = false;
 
 export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [address, setAddress] = useState<string | null>(null);
+  const [apiToken, setApiToken] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+  const [authenticating, setAuthenticating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved) setAddress(saved);
+
+    const savedJwt = window.localStorage.getItem(JWT_STORAGE_KEY);
+    if (savedJwt) setApiToken(savedJwt);
 
     if (
       typeof window !== 'undefined' &&
@@ -56,7 +67,8 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     ) {
       try {
         StellarWalletsKit.init({
-          network: Networks.TESTNET,
+          network:
+            STELLAR_NETWORK === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET,
           modules: [
             new FreighterModule(),
             new xBullModule(),
@@ -96,8 +108,10 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
   const disconnect = useCallback(() => {
     setAddress(null);
+    setApiToken(null);
     setError(null);
     window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(JWT_STORAGE_KEY);
     if (kitInitialized) {
       void StellarWalletsKit.disconnect().catch(() => undefined);
     }
@@ -115,14 +129,29 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       }
       const { signedTxXdr } = await StellarWalletsKit.signTransaction(xdr, {
         address,
-        networkPassphrase:
-          process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE ??
-          'Test SDF Network ; September 2015',
+        networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
       });
       return signedTxXdr;
     },
     [address],
   );
+
+  const authenticateApi = useCallback(async (): Promise<string> => {
+    if (!address) {
+      throw new Error('Connect a Stellar wallet before signing in');
+    }
+    setAuthenticating(true);
+    try {
+      const challenge = await api.getAuthChallenge(address);
+      const signedXdr = await signTransaction(challenge.transaction);
+      const { accessToken } = await api.verifyAuthChallenge(signedXdr);
+      setApiToken(accessToken);
+      window.localStorage.setItem(JWT_STORAGE_KEY, accessToken);
+      return accessToken;
+    } finally {
+      setAuthenticating(false);
+    }
+  }, [address, signTransaction]);
 
   return (
     <WalletContext.Provider
@@ -130,10 +159,13 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         address,
         connecting,
         error,
-        network: 'testnet',
+        network: STELLAR_NETWORK,
+        apiToken,
+        authenticating,
         connect,
         disconnect,
         signTransaction,
+        authenticateApi,
       }}
     >
       {children}

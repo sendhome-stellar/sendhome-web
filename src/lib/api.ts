@@ -52,6 +52,25 @@ export interface AnchorTransactionStatus {
   feeAmount?: string;
   stellarTxId?: string;
   stellar_transaction_id?: string;
+  withdraw_anchor_account?: string;
+  withdraw_memo?: string;
+  withdraw_memo_type?: string;
+  amount_in?: string;
+  amount_out?: string;
+  message?: string;
+  more_info_url?: string;
+  rawPayload?: Record<string, unknown>;
+}
+
+export interface NotificationItem {
+  id: string;
+  recipientAddress: string;
+  channel: string;
+  eventType: string;
+  title: string;
+  body: string;
+  readAt: string | null;
+  createdAt: string;
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -162,5 +181,43 @@ export const api = {
 
   syncVault(onChainId: string) {
     return requestJson(`/vaults/${onChainId}/sync`, { method: 'POST' });
+  },
+
+  getAuthChallenge(stellarAddress: string) {
+    return requestJson<{
+      transaction: string;
+      network_passphrase: string;
+      expiresAt: string;
+    }>('/auth/challenge', {
+      method: 'POST',
+      body: JSON.stringify({ stellarAddress }),
+    });
+  },
+
+  verifyAuthChallenge(transaction: string) {
+    return requestJson<{
+      accessToken: string;
+      stellarAddress: string;
+      expiresIn: string;
+    }>('/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify({ transaction }),
+    });
+  },
+
+  listNotifications(token: string) {
+    return requestJson<NotificationItem[]>('/notifications', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  },
+
+  markNotificationRead(id: string, token: string) {
+    return requestJson<NotificationItem>(
+      `/notifications/${encodeURIComponent(id)}/read`,
+      {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
   },
 };
