@@ -3,9 +3,11 @@
 import { useQuery } from '@tanstack/react-query';
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpFromLine,
   CheckCircle,
   Clock,
+  Coins,
   Send,
   Wallet,
 } from 'lucide-react';
@@ -13,8 +15,11 @@ import { AnchorModal } from '@/components/anchor-modal';
 import { EmptyCard, ErrorCard, LoadingCard } from '@/components/state-views';
 import { TxStatusBanner, type TxStatus } from '@/components/tx-status-banner';
 import {
+  buildChangeTrustXdr,
   createVaultClient,
   formatStroops,
+  getAccountBalances,
+  submitSignedHorizonXdr,
   type BeneficiaryInfo,
   type EarmarkInfo,
 } from '@/lib/soroban';
@@ -22,9 +27,16 @@ import { useWallet } from '@/lib/wallet';
 
 export default function BeneficiaryPage() {
   const { address, signTransaction } = useWallet();
-  const [selectedVaultId, setSelectedVaultId] = useState('1');
+  const [selectedVaultId, setSelectedVaultId] = useState('');
   const [txStatus, setTxStatus] = useState<TxStatus>({ state: 'idle' });
   const [withdrawModalOpen, setWithdrawModalOpen] = useState(false);
+  const [addingTrustline, setAddingTrustline] = useState(false);
+
+  const balancesQuery = useQuery({
+    queryKey: ['account-balances', address],
+    enabled: Boolean(address),
+    queryFn: () => getAccountBalances(address!),
+  });
 
   const benVaultIdsQuery = useQuery({
     queryKey: ['beneficiary-vault-ids', address],
@@ -36,12 +48,13 @@ export default function BeneficiaryPage() {
     },
   });
 
+  const vaultIds = benVaultIdsQuery.data ?? [];
   const activeVaultId =
-    benVaultIdsQuery.data && benVaultIdsQuery.data.length > 0
-      ? benVaultIdsQuery.data.includes(selectedVaultId)
+    vaultIds.length > 0
+      ? vaultIds.includes(selectedVaultId)
         ? selectedVaultId
-        : benVaultIdsQuery.data[0]
-      : selectedVaultId;
+        : vaultIds[0]
+      : '';
 
   const benStateQuery = useQuery({
     queryKey: ['beneficiary-state', address, activeVaultId],
@@ -81,17 +94,20 @@ export default function BeneficiaryPage() {
     }>,
   ) {
     if (!address) return;
-    setTxStatus({ state: 'pending', message: `${label} — waiting for signature...` });
+    setTxStatus({
+      state: 'pending',
+      message: `${label} — waiting for signature...`,
+    });
     try {
       const client = await createVaultClient(address, signTransaction);
       const assembled = await fn(client);
       const sent = await assembled.signAndSend();
       setTxStatus({
         state: 'success',
-        message: `${label} confirmed on Stellar Testnet.`,
+        message: `${label} confirmed on Stellar.`,
         txHash: sent.getTransactionResponse?.txHash,
       });
-      await benStateQuery.refetch();
+      await Promise.all([balancesQuery.refetch(), benStateQuery.refetch()]);
     } catch (err) {
       setTxStatus({
         state: 'error',
@@ -99,6 +115,34 @@ export default function BeneficiaryPage() {
       });
     }
   }
+
+  const handleAddUsdcTrustline = async () => {
+    if (!address) return;
+    setAddingTrustline(true);
+    setTxStatus({
+      state: 'pending',
+      message: 'Adding USDC trustline — waiting for wallet signature...',
+    });
+    try {
+      const xdr = await buildChangeTrustXdr(address);
+      const signed = await signTransaction(xdr);
+      const res = await submitSignedHorizonXdr(signed);
+      setTxStatus({
+        state: 'success',
+        message: 'USDC trustline added to your Stellar account.',
+        txHash: res.hash,
+      });
+      await balancesQuery.refetch();
+    } catch (err) {
+      setTxStatus({
+        state: 'error',
+        message:
+          err instanceof Error ? err.message : 'Failed to add USDC trustline',
+      });
+    } finally {
+      setAddingTrustline(false);
+    }
+  };
 
   if (!address) {
     return (
@@ -114,28 +158,82 @@ export default function BeneficiaryPage() {
 
   return (
     <div className="mx-auto max-w-lg space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Beneficiary Home</h1>
           <p className="text-xs text-slate-600">
             Mobile-first household allowance &amp; bill release
           </p>
         </div>
-        <label className="text-xs text-slate-600">
-          Vault #
-          <input
-            type="number"
-            min={1}
+        {vaultIds.length > 0 && (
+          <select
+            aria-label="Select beneficiary vault"
             value={activeVaultId}
             onChange={(e) => setSelectedVaultId(e.target.value)}
-            className="ml-1 w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
-          />
-        </label>
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium"
+          >
+            {vaultIds.map((id) => (
+              <option key={id} value={id}>
+                Vault #{id}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
+
+      {balancesQuery.data && (
+        <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+            <Coins className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+            Wallet Balance
+          </span>
+          <div className="flex items-center gap-3">
+            <span>
+              <strong className="text-slate-900">
+                {Number(balancesQuery.data.xlm).toFixed(2)}
+              </strong>{' '}
+              XLM
+            </span>
+            <span className="text-slate-300">|</span>
+            <span>
+              <strong className="text-slate-900">
+                {Number(balancesQuery.data.usdc).toFixed(2)}
+              </strong>{' '}
+              USDC
+            </span>
+          </div>
+        </div>
+      )}
+
+      {balancesQuery.data?.exists && !balancesQuery.data.hasUsdcTrustline && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              Add a <strong>USDC trustline</strong> before claiming allowances.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={addingTrustline}
+            onClick={handleAddUsdcTrustline}
+            className="rounded-lg bg-amber-700 px-3 py-1.5 font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+          >
+            {addingTrustline ? 'Signing...' : 'Add USDC Trustline'}
+          </button>
+        </div>
+      )}
 
       <TxStatusBanner status={txStatus} />
 
-      {benStateQuery.isLoading ? (
+      {benVaultIdsQuery.isLoading ? (
+        <LoadingCard label="Finding vaults for your address..." />
+      ) : !activeVaultId ? (
+        <EmptyCard
+          title="No vaults assigned yet"
+          description="Once a sender adds your Stellar address as a beneficiary to a family vault, it will appear here."
+        />
+      ) : benStateQuery.isLoading ? (
         <LoadingCard label="Checking your claimable allowance..." />
       ) : benStateQuery.isError ? (
         <ErrorCard
@@ -267,6 +365,10 @@ export default function BeneficiaryPage() {
         amount="25"
         isOpen={withdrawModalOpen}
         onClose={() => setWithdrawModalOpen(false)}
+        onCompleted={() => {
+          void balancesQuery.refetch();
+          void benStateQuery.refetch();
+        }}
       />
     </div>
   );

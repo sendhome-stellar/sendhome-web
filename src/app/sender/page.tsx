@@ -3,7 +3,9 @@
 import { useQuery } from '@tanstack/react-query';
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownToLine,
+  Coins,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -17,9 +19,13 @@ import { EmptyCard, ErrorCard, LoadingCard } from '@/components/state-views';
 import { TxStatusBanner, type TxStatus } from '@/components/tx-status-banner';
 import { api } from '@/lib/api';
 import {
+  buildChangeTrustXdr,
   createVaultClient,
   DEFAULT_USDC_SAC,
   formatStroops,
+  getAccountBalances,
+  isValidStellarAddress,
+  submitSignedHorizonXdr,
   toStroops,
   type BeneficiaryInfo,
   type EarmarkInfo,
@@ -27,22 +33,31 @@ import {
 } from '@/lib/soroban';
 import { useWallet } from '@/lib/wallet';
 
+const PERIOD_PRESETS = [
+  { label: 'Daily (24h)', value: '86400' },
+  { label: 'Weekly (7d)', value: '604800' },
+  { label: 'Biweekly (14d)', value: '1209600' },
+  { label: 'Monthly (30d)', value: '2592000' },
+  { label: 'Custom', value: 'custom' },
+];
+
 export default function SenderDashboardPage() {
   const { address, signTransaction } = useWallet();
   const [txStatus, setTxStatus] = useState<TxStatus>({ state: 'idle' });
   const [anchorOpen, setAnchorOpen] = useState(false);
+  const [addingTrustline, setAddingTrustline] = useState(false);
 
   // Create vault form
   const [tokenAddr, setTokenAddr] = useState(DEFAULT_USDC_SAC);
+  const [periodPreset, setPeriodPreset] = useState('604800');
   const [periodSecs, setPeriodSecs] = useState('604800');
   const [carryOverCap, setCarryOverCap] = useState('2');
-  const [ben1Addr, setBen1Addr] = useState('');
-  const [ben1Amt, setBen1Amt] = useState('25');
-  const [ben2Addr, setBen2Addr] = useState('');
-  const [ben2Amt, setBen2Amt] = useState('15');
+  const [beneficiaryRows, setBeneficiaryRows] = useState<
+    Array<{ address: string; amount: string }>
+  >([{ address: '', amount: '25' }]);
 
   // Selected vault operations
-  const [selectedVaultId, setSelectedVaultId] = useState<string>('1');
+  const [selectedVaultId, setSelectedVaultId] = useState<string>('');
   const [depositAmt, setDepositAmt] = useState('100');
   const [newBenAddr, setNewBenAddr] = useState('');
   const [newBenAmt, setNewBenAmt] = useState('20');
@@ -51,6 +66,12 @@ export default function SenderDashboardPage() {
   const [earmarkLabel, setEarmarkLabel] = useState('School Fees');
   const [earmarkDays, setEarmarkDays] = useState('14');
   const [withdrawAmt, setWithdrawAmt] = useState('10');
+
+  const balancesQuery = useQuery({
+    queryKey: ['account-balances', address],
+    enabled: Boolean(address),
+    queryFn: () => getAccountBalances(address!),
+  });
 
   const vaultIdsQuery = useQuery({
     queryKey: ['sender-vault-ids', address],
@@ -62,12 +83,13 @@ export default function SenderDashboardPage() {
     },
   });
 
+  const vaultIds = vaultIdsQuery.data ?? [];
   const activeVaultId =
-    vaultIdsQuery.data && vaultIdsQuery.data.length > 0
-      ? vaultIdsQuery.data.includes(selectedVaultId)
+    vaultIds.length > 0
+      ? vaultIds.includes(selectedVaultId)
         ? selectedVaultId
-        : vaultIdsQuery.data[0]
-      : selectedVaultId;
+        : vaultIds[0]
+      : '';
 
   const vaultDetailsQuery = useQuery({
     queryKey: ['vault-details', activeVaultId],
@@ -105,7 +127,10 @@ export default function SenderDashboardPage() {
     }>,
   ) {
     if (!address) return;
-    setTxStatus({ state: 'pending', message: `${label} — waiting for wallet signature...` });
+    setTxStatus({
+      state: 'pending',
+      message: `${label} — waiting for wallet signature...`,
+    });
     try {
       const client = await createVaultClient(address, signTransaction);
       const assembled = await fn(client);
@@ -113,10 +138,11 @@ export default function SenderDashboardPage() {
       const txHash = sent.getTransactionResponse?.txHash;
       setTxStatus({
         state: 'success',
-        message: `${label} confirmed on Stellar Testnet.`,
+        message: `${label} confirmed on Stellar.`,
         txHash,
       });
       await Promise.all([
+        balancesQuery.refetch(),
         vaultIdsQuery.refetch(),
         vaultDetailsQuery.refetch(),
         eventsQuery.refetch(),
@@ -129,11 +155,66 @@ export default function SenderDashboardPage() {
     }
   }
 
+  const handleAddUsdcTrustline = async () => {
+    if (!address) return;
+    setAddingTrustline(true);
+    setTxStatus({
+      state: 'pending',
+      message: 'Adding USDC trustline — waiting for wallet signature...',
+    });
+    try {
+      const xdr = await buildChangeTrustXdr(address);
+      const signed = await signTransaction(xdr);
+      const res = await submitSignedHorizonXdr(signed);
+      setTxStatus({
+        state: 'success',
+        message: 'USDC trustline added to your Stellar account.',
+        txHash: res.hash,
+      });
+      await balancesQuery.refetch();
+    } catch (err) {
+      setTxStatus({
+        state: 'error',
+        message:
+          err instanceof Error ? err.message : 'Failed to add USDC trustline',
+      });
+    } finally {
+      setAddingTrustline(false);
+    }
+  };
+
   const handleCreateVault = async (e: React.FormEvent) => {
     e.preventDefault();
     const beneficiaries: Array<[string, bigint]> = [];
-    if (ben1Addr.trim()) beneficiaries.push([ben1Addr.trim(), toStroops(ben1Amt)]);
-    if (ben2Addr.trim()) beneficiaries.push([ben2Addr.trim(), toStroops(ben2Amt)]);
+    for (let i = 0; i < beneficiaryRows.length; i += 1) {
+      const row = beneficiaryRows[i];
+      const addr = row.address.trim();
+      if (!addr) continue;
+      if (!isValidStellarAddress(addr)) {
+        setTxStatus({
+          state: 'error',
+          message: `Beneficiary ${i + 1} is not a valid Stellar public key (G...).`,
+        });
+        return;
+      }
+      const stroops = toStroops(row.amount);
+      if (stroops <= BigInt(0)) {
+        setTxStatus({
+          state: 'error',
+          message: `Beneficiary ${i + 1} allowance must be greater than 0.`,
+        });
+        return;
+      }
+      beneficiaries.push([addr, stroops]);
+    }
+
+    if (Number(periodSecs) <= 0) {
+      setTxStatus({
+        state: 'error',
+        message: 'Period seconds must be greater than 0.',
+      });
+      return;
+    }
 
     await runContractTx('Create Vault', (c) =>
       c.create_vault({
@@ -167,16 +248,68 @@ export default function SenderDashboardPage() {
             Fund via Stellar Test Anchor (SEP-24), schedule allowances, and protect earmarked bills.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setAnchorOpen(true)}
-          data-testid="fund-anchor-btn"
-          className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-        >
-          <ArrowDownToLine className="h-4 w-4" aria-hidden="true" />
-          Fund via Test Anchor (SEP-24)
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          {balancesQuery.data && (
+            <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs">
+              <Coins className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+              <span>
+                <strong className="text-slate-900">
+                  {Number(balancesQuery.data.xlm).toFixed(2)}
+                </strong>{' '}
+                XLM
+              </span>
+              <span className="text-slate-300">|</span>
+              <span>
+                <strong className="text-slate-900">
+                  {Number(balancesQuery.data.usdc).toFixed(2)}
+                </strong>{' '}
+                USDC
+              </span>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setAnchorOpen(true)}
+            data-testid="fund-anchor-btn"
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+          >
+            <ArrowDownToLine className="h-4 w-4" aria-hidden="true" />
+            Fund via Test Anchor (SEP-24)
+          </button>
+        </div>
       </div>
+
+      {balancesQuery.data && !balancesQuery.data.exists && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              Your Stellar account is not yet funded on this network. Click{' '}
+              <strong>Fund with Friendbot</strong> in the header to activate it.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {balancesQuery.data?.exists && !balancesQuery.data.hasUsdcTrustline && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              Your wallet does not have a <strong>USDC trustline</strong> yet.
+              Add one before depositing or receiving USDC.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={addingTrustline}
+            onClick={handleAddUsdcTrustline}
+            className="rounded-lg bg-amber-700 px-3 py-1.5 font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+          >
+            {addingTrustline ? 'Signing...' : 'Add USDC Trustline'}
+          </button>
+        </div>
+      )}
 
       <TxStatusBanner status={txStatus} />
 
@@ -197,20 +330,41 @@ export default function SenderDashboardPage() {
               required
             />
           </label>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
+            <label className="block text-xs font-semibold text-slate-700">
+              Schedule Preset
+              <select
+                value={periodPreset}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setPeriodPreset(v);
+                  if (v !== 'custom') setPeriodSecs(v);
+                }}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs"
+              >
+                {PERIOD_PRESETS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <label className="block text-xs font-semibold text-slate-700">
               Period (seconds)
               <input
                 type="number"
                 min={1}
                 value={periodSecs}
-                onChange={(e) => setPeriodSecs(e.target.value)}
+                onChange={(e) => {
+                  setPeriodPreset('custom');
+                  setPeriodSecs(e.target.value);
+                }}
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 required
               />
             </label>
             <label className="block text-xs font-semibold text-slate-700">
-              Carry-over Cap (periods, 0=uncapped)
+              Carry-over Cap
               <input
                 type="number"
                 min={0}
@@ -221,42 +375,75 @@ export default function SenderDashboardPage() {
               />
             </label>
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <input
-              type="text"
-              placeholder="Beneficiary 1 (G...)"
-              value={ben1Addr}
-              onChange={(e) => setBen1Addr(e.target.value)}
-              aria-label="Beneficiary 1 address"
-              className="col-span-2 rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs"
-            />
-            <input
-              type="number"
-              placeholder="Amount"
-              value={ben1Amt}
-              onChange={(e) => setBen1Amt(e.target.value)}
-              aria-label="Beneficiary 1 allowance"
-              className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
-            />
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-700">
+                Initial Beneficiaries
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setBeneficiaryRows((prev) => [
+                    ...prev,
+                    { address: '', amount: '15' },
+                  ])
+                }
+                className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:underline"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Beneficiary
+              </button>
+            </div>
+            {beneficiaryRows.map((row, idx) => (
+              <div key={idx} className="grid grid-cols-12 gap-2">
+                <input
+                  type="text"
+                  placeholder={`Beneficiary ${idx + 1} (G...)`}
+                  value={row.address}
+                  onChange={(e) =>
+                    setBeneficiaryRows((prev) =>
+                      prev.map((r, i) =>
+                        i === idx ? { ...r, address: e.target.value } : r,
+                      ),
+                    )
+                  }
+                  aria-label={`Beneficiary ${idx + 1} address`}
+                  className="col-span-7 rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs"
+                />
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  placeholder="USDC"
+                  value={row.amount}
+                  onChange={(e) =>
+                    setBeneficiaryRows((prev) =>
+                      prev.map((r, i) =>
+                        i === idx ? { ...r, amount: e.target.value } : r,
+                      ),
+                    )
+                  }
+                  aria-label={`Beneficiary ${idx + 1} allowance`}
+                  className="col-span-4 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                />
+                {beneficiaryRows.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBeneficiaryRows((prev) =>
+                        prev.filter((_, i) => i !== idx),
+                      )
+                    }
+                    aria-label={`Remove beneficiary row ${idx + 1}`}
+                    className="col-span-1 flex items-center justify-center rounded-xl text-rose-600 hover:bg-rose-50"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <input
-              type="text"
-              placeholder="Beneficiary 2 (optional G...)"
-              value={ben2Addr}
-              onChange={(e) => setBen2Addr(e.target.value)}
-              aria-label="Beneficiary 2 address"
-              className="col-span-2 rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs"
-            />
-            <input
-              type="number"
-              placeholder="Amount"
-              value={ben2Amt}
-              onChange={(e) => setBen2Amt(e.target.value)}
-              aria-label="Beneficiary 2 allowance"
-              className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
-            />
-          </div>
+
           <button
             type="submit"
             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
@@ -271,19 +458,26 @@ export default function SenderDashboardPage() {
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-lg font-bold text-slate-900">Active Vault</h2>
             <div className="flex items-center gap-2">
-              <label className="text-xs text-slate-600">
-                Vault #
-                <input
-                  type="number"
-                  min={1}
+              {vaultIds.length > 0 && (
+                <select
+                  aria-label="Select vault"
                   value={activeVaultId}
                   onChange={(e) => setSelectedVaultId(e.target.value)}
-                  className="ml-1 w-16 rounded-lg border border-slate-300 px-2 py-1 text-xs"
-                />
-              </label>
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium"
+                >
+                  {vaultIds.map((id) => (
+                    <option key={id} value={id}>
+                      Vault #{id}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
-                onClick={() => vaultDetailsQuery.refetch()}
+                onClick={() => {
+                  void vaultIdsQuery.refetch();
+                  void vaultDetailsQuery.refetch();
+                }}
                 aria-label="Refresh vault"
                 className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
               >
@@ -292,14 +486,21 @@ export default function SenderDashboardPage() {
             </div>
           </div>
 
-          {vaultDetailsQuery.isLoading ? (
+          {vaultIdsQuery.isLoading ? (
+            <LoadingCard label="Loading your Soroban vaults..." />
+          ) : !activeVaultId ? (
+            <EmptyCard
+              title="No vaults created yet"
+              description="Use the Create Family Vault form on the left to deploy your first remittance vault."
+            />
+          ) : vaultDetailsQuery.isLoading ? (
             <LoadingCard label="Reading Soroban vault state..." />
           ) : vaultDetailsQuery.isError ? (
             <ErrorCard
               message={
                 vaultDetailsQuery.error instanceof Error
                   ? vaultDetailsQuery.error.message
-                  : 'Vault not found on-chain yet. Create a vault to begin.'
+                  : 'Unable to read vault state from Soroban.'
               }
               onRetry={() => vaultDetailsQuery.refetch()}
             />
@@ -429,17 +630,25 @@ export default function SenderDashboardPage() {
             />
             <button
               type="button"
-              onClick={() =>
-                runContractTx('Update Beneficiary', (c) =>
+              disabled={!activeVaultId}
+              onClick={() => {
+                if (!isValidStellarAddress(newBenAddr)) {
+                  setTxStatus({
+                    state: 'error',
+                    message: 'Enter a valid beneficiary Stellar address (G...).',
+                  });
+                  return;
+                }
+                void runContractTx('Update Beneficiary', (c) =>
                   c.update_beneficiary({
                     vault_id: BigInt(activeVaultId),
                     sender: address,
                     beneficiary: newBenAddr.trim(),
                     allowance_per_period: toStroops(newBenAmt),
                   }),
-                )
-              }
-              className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                );
+              }}
+              className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
             >
               <UserPlus className="h-3.5 w-3.5" /> Save
             </button>
@@ -482,7 +691,7 @@ export default function SenderDashboardPage() {
           ) : (
             <EmptyCard
               title="No beneficiaries loaded"
-              description="Add a household beneficiary above or select a vault ID."
+              description="Add a household beneficiary above or create a vault first."
             />
           )}
         </section>
@@ -523,11 +732,19 @@ export default function SenderDashboardPage() {
           </div>
           <button
             type="button"
+            disabled={!activeVaultId}
             onClick={() => {
+              if (!isValidStellarAddress(earmarkPayee)) {
+                setTxStatus({
+                  state: 'error',
+                  message: 'Enter a valid payee Stellar address (G...).',
+                });
+                return;
+              }
               const expiresAt = BigInt(
                 Math.floor(Date.now() / 1000) + Number(earmarkDays || 14) * 86400,
               );
-              return runContractTx('Create Earmark', (c) =>
+              void runContractTx('Create Earmark', (c) =>
                 c.create_earmark({
                   vault_id: BigInt(activeVaultId),
                   sender: address,
@@ -538,7 +755,7 @@ export default function SenderDashboardPage() {
                 }),
               );
             }}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
           >
             <ShieldAlert className="h-4 w-4" /> Create Payee Earmark
           </button>
@@ -639,6 +856,10 @@ export default function SenderDashboardPage() {
         amount="100"
         isOpen={anchorOpen}
         onClose={() => setAnchorOpen(false)}
+        onCompleted={() => {
+          void balancesQuery.refetch();
+          void vaultDetailsQuery.refetch();
+        }}
       />
     </div>
   );
